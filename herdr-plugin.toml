@@ -1,0 +1,43 @@
+id = "xav-ie.herdr-park"
+name = "Herdr Park"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Park a pane to free its memory and wake it later, on a timer or by hand, with its folder, screen and Claude session restored."
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "park"
+title = "Park: park this pane"
+description = "Ask for a name, wake time and prompt, then save and close the focused pane."
+contexts = ["pane", "workspace", "global"]
+command = ["./herdr-park", "action-park"]
+
+[[actions]]
+id = "list"
+title = "Park: list parked panes"
+description = "Show parked panes; wake or forget one."
+contexts = ["pane", "workspace", "global"]
+command = ["./herdr-park", "action-list"]
+
+[[actions]]
+id = "wake-due"
+title = "Park: wake panes that are due"
+description = "Run by a timer every few minutes."
+contexts = ["global"]
+command = ["./herdr-park", "wake-due"]
+
+[[panes]]
+id = "form"
+title = "Park pane"
+placement = "popup"
+width = "70%"
+height = "40%"
+command = ["./herdr-park", "form"]
+
+[[panes]]
+id = "picker"
+title = "Parked panes"
+placement = "popup"
+width = "80%"
+height = "60%"
+command = ["./herdr-park", "picker"]

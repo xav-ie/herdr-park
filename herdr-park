@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Park a herdr pane to free its memory, and bring it back later.
+
+Parking saves what herdr's own restart recovery restores (folder, screen,
+Claude session, position in the tab), closes the pane, and optionally
+schedules a wake with a prompt for the resumed agent.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "herdr-park",
+)
+PLUGIN_ID = "xav-ie.herdr-park"
+CLAUDE_KEEP_VALUE_FLAGS = {
+    "--setting-sources",
+    "--model",
+    "--permission-mode",
+    "--add-dir",
+    "--agent",
+    "--settings",
+    "--plugin-dir",
+    "--mcp-config",
+}
+CLAUDE_KEEP_BOOL_FLAGS = {"--dangerously-skip-permissions", "--verbose"}
+
+
+def herdr_bin():
+    return os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr") or "herdr"
+
+
+def herdr_raw(*args, check=True):
+    proc = subprocess.run(
+        [herdr_bin(), *args], capture_output=True, text=True, check=False
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"herdr {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc.stdout
+
+
+def herdr(*args):
+    out = json.loads(herdr_raw(*args))
+    if "error" in out:
+        raise RuntimeError(f"herdr {' '.join(args)}: {out['error'].get('message')}")
+    return out["result"]
+
+
+def notify(title, body=""):
+    args = ["notification", "show", title]
+    if body:
+        args += ["--body", body]
+    herdr_raw(*args, check=False)
+
+
+def record_path(name):
+    return os.path.join(STATE_DIR, f"{name}.json")
+
+
+def screen_path(name):
+    return os.path.join(STATE_DIR, f"{name}.ansi")
+
+
+def load_records():
+    if not os.path.isdir(STATE_DIR):
+        return []
+    recs = []
+    for f in sorted(os.listdir(STATE_DIR)):
+        if f.endswith(".json"):
+            with open(os.path.join(STATE_DIR, f)) as fh:
+                recs.append(json.load(fh))
+    return recs
+
+
+def parse_when(text):
+    if not text:
+        return None
+    text = text.strip()
+    m = re.fullmatch(r"\+?(\d+)\s*([mhd])", text)
+    if m:
+        unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
+        when = dt.datetime.now() + dt.timedelta(**{unit: int(m.group(1))})
+        return when.replace(second=0, microsecond=0).isoformat(timespec="minutes")
+    try:
+        return dt.datetime.fromisoformat(text).isoformat(timespec="minutes")
+    except ValueError:
+        pass
+    if shutil.which("date"):
+        proc = subprocess.run(
+            ["date", "-d", text, "+%Y-%m-%dT%H:%M"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    raise SystemExit(f"could not understand wake time {text!r}")
+
+
+def slug(text):
+    s = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower()
+    return s[:40] or "pane"
+
+
+def find_pane(pane_id):
+    for p in herdr("pane", "list")["panes"]:
+        if p["pane_id"] == pane_id:
+            return p
+    return None
+
+
+def neighbor_of(pane_id):
+    layout = herdr("pane", "layout", "--pane", pane_id)["layout"]
+    rects = {p["pane_id"]: p["rect"] for p in layout["panes"]}
+    me = rects.pop(pane_id)
+    best = None
+    for other, r in rects.items():
+        cand = None
+        if r["x"] + r["width"] == me["x"] or me["x"] + me["width"] == r["x"]:
+            overlap = min(r["y"] + r["height"], me["y"] + me["height"]) - max(
+                r["y"], me["y"]
+            )
+            after = r["x"] < me["x"]
+            first, second = (r, me) if after else (me, r)
+            share = first["width"] / (first["width"] + second["width"])
+            cand = (overlap, other, "right", after, share)
+        elif r["y"] + r["height"] == me["y"] or me["y"] + me["height"] == r["y"]:
+            overlap = min(r["x"] + r["width"], me["x"] + me["width"]) - max(
+                r["x"], me["x"]
+            )
+            after = r["y"] < me["y"]
+            first, second = (r, me) if after else (me, r)
+            share = first["height"] / (first["height"] + second["height"])
+            cand = (overlap, other, "down", after, share)
+        if cand and cand[0] > 0 and (best is None or cand[0] > best[0]):
+            best = cand
+    if best is None:
+        return None
+    _, other, direction, after, share = best
+    return {
+        "pane": other,
+        "direction": direction,
+        "after": after,
+        "ratio": round(share, 3),
+    }
+
+
+def claude_flags(pane_id):
+    info = herdr("pane", "process-info", "--pane", pane_id)["process_info"]
+    for proc in info.get("foreground_processes", []):
+        argv = proc.get("argv") or []
+        if argv and os.path.basename(argv[0]) == "claude":
+            kept, i = [], 1
+            while i < len(argv):
+                tok = argv[i]
+                if tok in CLAUDE_KEEP_VALUE_FLAGS and i + 1 < len(argv):
+                    pair = [tok, argv[i + 1]]
+                    if not any(kept[j : j + 2] == pair for j in range(len(kept))):
+                        kept += pair
+                    i += 2
+                    continue
+                if tok in CLAUDE_KEEP_BOOL_FLAGS and tok not in kept:
+                    kept.append(tok)
+                i += 1
+            return kept
+    return []
+
+
+def cmd_park(args):
+    pane_id = args.pane or os.environ.get("HERDR_PANE_ID")
+    if not pane_id:
+        pane_id = herdr("pane", "current")["pane"]["pane_id"]
+    pane = find_pane(pane_id)
+    if pane is None:
+        raise SystemExit(f"no pane {pane_id}")
+    tab = herdr("tab", "get", pane["tab_id"])["tab"]
+    ws = herdr("workspace", "get", pane["workspace_id"])["workspace"]
+    session = (pane.get("agent_session") or {}).get("value")
+    agent = pane.get("agent") if session else None
+
+    name = args.name or slug(tab.get("label") or pane_id)
+    base, n = name, 2
+    while os.path.exists(record_path(name)):
+        name, n = f"{base}-{n}", n + 1
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    rec = {
+        "name": name,
+        "parked_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "wake_at": parse_when(args.at),
+        "prompt": args.prompt,
+        "workspace_id": pane["workspace_id"],
+        "workspace": ws.get("label"),
+        "tab_id": pane["tab_id"],
+        "tab": tab.get("label"),
+        "pane_id": pane_id,
+        "cwd": pane.get("foreground_cwd") or pane.get("cwd"),
+        "neighbor": neighbor_of(pane_id) if tab.get("pane_count", 1) > 1 else None,
+        "agent": agent,
+        "agent_session": session,
+        "agent_flags": claude_flags(pane_id) if agent == "claude" else [],
+    }
+    if not agent:
+        screen = herdr_raw(
+            "pane", "read", pane_id, "--source", "recent", "--format", "ansi",
+            "--lines", "200",
+        )
+        with open(screen_path(name), "w") as fh:
+            fh.write(screen)
+    with open(record_path(name), "w") as fh:
+        json.dump(rec, fh, indent=2)
+
+    when = f" until {rec['wake_at']}" if rec["wake_at"] else ""
+    notify(f"Parked {name}{when}", rec["prompt"] or "")
+    print(f"parked {name}{when}")
+
+    own = pane_id == os.environ.get("HERDR_PANE_ID")
+    if own or args.when_idle:
+        spawn_detached([sys.argv[0], "close-later", pane_id, "idle" if agent else "now"])
+    else:
+        herdr_raw("pane", "close", pane_id)
+
+
+def spawn_detached(argv):
+    if shutil.which("systemd-run"):
+        r = subprocess.run(
+            ["systemd-run", "--user", "--collect", "--quiet", *argv],
+            check=False,
+        )
+        if r.returncode == 0:
+            return
+    subprocess.Popen(
+        argv,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def cmd_close_later(args):
+    if args.mode == "idle":
+        time.sleep(3)
+        herdr_raw(
+            "agent", "wait", args.pane, "--until", "idle", "--until", "blocked",
+            "--until", "done", "--timeout", "900000", check=False,
+        )
+    time.sleep(2)
+    if find_pane(args.pane):
+        herdr_raw("pane", "close", args.pane, check=False)
+
+
+def workspace_for(rec):
+    wss = herdr("workspace", "list")["workspaces"]
+    for w in wss:
+        if w["workspace_id"] == rec["workspace_id"]:
+            return w["workspace_id"]
+    for w in wss:
+        if rec.get("workspace") and w.get("label") == rec["workspace"]:
+            return w["workspace_id"]
+    focused = [w for w in wss if w.get("focused")]
+    return (focused or wss)[0]["workspace_id"]
+
+
+def place_pane(rec):
+    panes = herdr("pane", "list")["panes"]
+    ids = {p["pane_id"] for p in panes}
+    nb = rec.get("neighbor")
+    if nb and nb["pane"] in ids:
+        new = herdr(
+            "pane", "split", nb["pane"], "--direction", nb["direction"],
+            "--ratio", str(nb["ratio"]), "--cwd", rec["cwd"], "--no-focus",
+        )["pane"]["pane_id"]
+        if not nb["after"]:
+            herdr_raw(
+                "pane", "swap", "--source-pane", new, "--target-pane", nb["pane"],
+                check=False,
+            )
+        return new
+    ws = workspace_for(rec)
+    tabs = herdr("tab", "list")["tabs"]
+    same = [t for t in tabs if t["tab_id"] == rec["tab_id"]] or [
+        t for t in tabs
+        if t["workspace_id"] == ws and rec.get("tab") and t.get("label") == rec["tab"]
+    ]
+    if same:
+        host = next(p["pane_id"] for p in panes if p["tab_id"] == same[0]["tab_id"])
+        return herdr(
+            "pane", "split", host, "--direction", "right", "--cwd", rec["cwd"],
+            "--no-focus",
+        )["pane"]["pane_id"]
+    created = herdr(
+        "tab", "create", "--workspace", ws, "--cwd", rec["cwd"],
+        "--label", rec.get("tab") or rec["name"], "--no-focus",
+    )
+    return created["root_pane"]["pane_id"]
+
+
+def shell_name(pane_id):
+    info = herdr("pane", "process-info", "--pane", pane_id)["process_info"]
+    procs = info.get("foreground_processes") or [{}]
+    return os.path.basename(procs[0].get("name") or "")
+
+
+def wait_for_shell(pane_id, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        if shell_name(pane_id):
+            return
+        time.sleep(0.3)
+
+
+def wake(rec):
+    pane_id = place_pane(rec)
+    wait_for_shell(pane_id)
+    if rec.get("agent") == "claude" and rec.get("agent_session"):
+        herdr_raw(
+            "agent", "start", rec["name"], "--kind", "claude", "--pane", pane_id,
+            "--timeout", "120000", "--",
+            *rec.get("agent_flags", []), "--resume", rec["agent_session"],
+        )
+        if rec.get("prompt"):
+            herdr_raw("agent", "prompt", pane_id, rec["prompt"])
+    else:
+        path = screen_path(rec["name"])
+        if os.path.exists(path):
+            cat = "^cat" if shell_name(pane_id) == "nu" else "cat"
+            herdr_raw("pane", "run", pane_id, f"clear; {cat} {shlex.quote(path)}")
+            time.sleep(1)
+    notify(f"Woke {rec['name']}", rec.get("prompt") or rec.get("tab") or "")
+    for p in (record_path(rec["name"]), screen_path(rec["name"])):
+        if os.path.exists(p):
+            os.remove(p)
+    return pane_id
+
+
+def get_record(name):
+    path = record_path(name)
+    if not os.path.exists(path):
+        raise SystemExit(f"nothing parked as {name}")
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def cmd_wake(args):
+    print(f"woke {args.name} into {wake(get_record(args.name))}")
+
+
+def cmd_wake_due(_args):
+    now = dt.datetime.now()
+    for rec in load_records():
+        if rec.get("wake_at") and dt.datetime.fromisoformat(rec["wake_at"]) <= now:
+            try:
+                wake(rec)
+            except Exception as exc:
+                notify(f"Could not wake {rec['name']}", str(exc)[:200])
+                print(f"{rec['name']}: {exc}", file=sys.stderr)
+
+
+def cmd_ls(args):
+    recs = load_records()
+    if args.json:
+        print(json.dumps(recs, indent=2))
+        return
+    if not recs:
+        print("nothing parked")
+        return
+    for i, r in enumerate(recs, 1):
+        kind = r.get("agent") or "shell"
+        when = r.get("wake_at") or "manual"
+        print(f"{i:>2}. {r['name']:<28} {kind:<7} {when:<17} {r.get('workspace')}/{r.get('tab')}")
+        if r.get("prompt"):
+            print(f"      prompt: {r['prompt']}")
+
+
+def cmd_rm(args):
+    get_record(args.name)
+    for p in (record_path(args.name), screen_path(args.name)):
+        if os.path.exists(p):
+            os.remove(p)
+    print(f"forgot {args.name}")
+
+
+def cmd_action_park(_args):
+    pane_id = herdr("pane", "current")["pane"]["pane_id"]
+    herdr_raw(
+        "plugin", "pane", "open", "--plugin", PLUGIN_ID, "--entrypoint", "form",
+        "--env", f"HERDR_PARK_TARGET={pane_id}", "--focus",
+    )
+
+
+def cmd_action_list(_args):
+    herdr_raw(
+        "plugin", "pane", "open", "--plugin", PLUGIN_ID, "--entrypoint", "picker",
+        "--focus",
+    )
+
+
+def cmd_form(_args):
+    target = os.environ.get("HERDR_PARK_TARGET")
+    if not target:
+        raise SystemExit("no target pane")
+    print(f"Park pane {target}\n")
+    name = input("Name (blank for tab name): ").strip() or None
+    at = input("Wake at (blank = manual, e.g. +2h, 'thu 9am', 2026-12-03T09:00): ")
+    prompt = input("Prompt on wake (blank for none): ").strip() or None
+    ns = argparse.Namespace(
+        pane=target, name=name, at=at.strip() or None, prompt=prompt, when_idle=False
+    )
+    cmd_park(ns)
+
+
+def cmd_picker(_args):
+    recs = load_records()
+    cmd_ls(argparse.Namespace(json=False))
+    if not recs:
+        input("\nEnter to close")
+        return
+    choice = input("\nNumber to wake now, d<number> to forget, blank to close: ").strip()
+    if not choice:
+        return
+    forget = choice.startswith("d")
+    idx = int(choice.lstrip("d")) - 1
+    rec = recs[idx]
+    if forget:
+        cmd_rm(argparse.Namespace(name=rec["name"]))
+    else:
+        wake(rec)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="herdr-park", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("park", help="park a pane (default: this pane)")
+    p.add_argument("--pane")
+    p.add_argument("--name")
+    p.add_argument("--at", help="wake time: +30m, +2h, +3d, ISO, or anything `date -d` reads")
+    p.add_argument("--prompt", help="sent to a resumed agent on wake")
+    p.add_argument("--when-idle", action="store_true", help="close once the agent is idle")
+    p.set_defaults(fn=cmd_park)
+
+    p = sub.add_parser("ls", help="list parked panes")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+
+    p = sub.add_parser("wake", help="wake a parked pane now")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_wake)
+
+    p = sub.add_parser("wake-due", help="wake every pane whose time has come")
+    p.set_defaults(fn=cmd_wake_due)
+
+    p = sub.add_parser("rm", help="forget a parked pane without waking it")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_rm)
+
+    p = sub.add_parser("close-later")
+    p.add_argument("pane")
+    p.add_argument("mode", choices=["idle", "now"])
+    p.set_defaults(fn=cmd_close_later)
+
+    for name, fn in (
+        ("action-park", cmd_action_park),
+        ("action-list", cmd_action_list),
+        ("form", cmd_form),
+        ("picker", cmd_picker),
+    ):
+        sub.add_parser(name).set_defaults(fn=fn)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
