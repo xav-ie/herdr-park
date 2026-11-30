@@ -347,14 +347,35 @@ def wake(rec):
 
 def get_record(name):
     path = record_path(name)
-    if not os.path.exists(path):
-        raise SystemExit(f"nothing parked as {name}")
-    with open(path) as fh:
-        return json.load(fh)
+    if os.path.exists(path):
+        with open(path) as fh:
+            return json.load(fh)
+    recs = load_records()
+    if name.isdigit() and 1 <= int(name) <= len(recs):
+        return recs[int(name) - 1]
+    raise SystemExit(f"nothing parked as {name}")
+
+
+def pick_record(name, verb):
+    if name:
+        return get_record(name)
+    recs = load_records()
+    if not recs:
+        raise SystemExit("nothing parked")
+    if len(recs) == 1:
+        return recs[0]
+    cmd_ls(argparse.Namespace(json=False, names=False))
+    if not sys.stdin.isatty():
+        raise SystemExit(f"\nname or number to {verb}?")
+    choice = input(f"\nNumber or name to {verb}: ").strip()
+    if not choice:
+        raise SystemExit(0)
+    return get_record(choice)
 
 
 def cmd_wake(args):
-    print(f"woke {args.name} into {wake(get_record(args.name))}")
+    rec = pick_record(args.name, "wake")
+    print(f"woke {rec['name']} into {wake(rec)}")
 
 
 def cmd_wake_due(_args):
@@ -373,6 +394,12 @@ def cmd_ls(args):
     if args.json:
         print(json.dumps(recs, indent=2))
         return
+    if args.names:
+        for i, r in enumerate(recs, 1):
+            kind = r.get("agent") or "shell"
+            when = r.get("wake_at") or "manual"
+            print(f"{r['name']}\t{i} · {kind} · {when} · {r.get('workspace')}/{r.get('tab')}")
+        return
     if not recs:
         print("nothing parked")
         return
@@ -385,11 +412,72 @@ def cmd_ls(args):
 
 
 def cmd_rm(args):
-    get_record(args.name)
-    for p in (record_path(args.name), screen_path(args.name)):
+    name = pick_record(args.name, "forget")["name"]
+    for p in (record_path(name), screen_path(name)):
         if os.path.exists(p):
             os.remove(p)
-    print(f"forgot {args.name}")
+    print(f"forgot {name}")
+
+
+NU_COMPLETION = r'''def "nu-complete herdr-park parked" [] {
+  ^herdr-park ls --names | lines | where $it != "" | each {|l|
+    let parts = ($l | split row "\t")
+    {value: $parts.0, description: ($parts | get -o 1 | default "")}
+  }
+}
+
+def "nu-complete herdr-park commands" [] {
+  [park ls wake wake-due rm completion]
+}
+
+def "nu-complete herdr-park shells" [] { [nu zsh] }
+
+export extern "herdr-park" [command?: string@"nu-complete herdr-park commands"]
+export extern "herdr-park park" [
+  --pane: string
+  --name: string
+  --at: string
+  --prompt: string
+  --when-idle
+]
+export extern "herdr-park ls" [--json --names]
+export extern "herdr-park wake" [name?: string@"nu-complete herdr-park parked"]
+export extern "herdr-park rm" [name?: string@"nu-complete herdr-park parked"]
+export extern "herdr-park wake-due" []
+export extern "herdr-park completion" [shell: string@"nu-complete herdr-park shells"]
+'''
+
+ZSH_COMPLETION = r'''#compdef herdr-park
+_herdr_park_parked() {
+  local -a items
+  local line
+  for line in "${(@f)$(herdr-park ls --names 2>/dev/null)}"; do
+    [[ -n $line ]] && items+=("${line%%$'\t'*}:${line#*$'\t'}")
+  done
+  _describe 'parked pane' items
+}
+_herdr_park() {
+  local -a cmds
+  cmds=(park:'park a pane' ls:'list parked panes' wake:'wake a parked pane now'
+        wake-due:'wake panes that are due' rm:'forget a parked pane' completion:'print completions')
+  if (( CURRENT == 2 )); then
+    _describe command cmds
+    return
+  fi
+  case $words[2] in
+    wake|rm) _herdr_park_parked ;;
+    park) _arguments '--pane[pane id]:pane:' '--name[name]:name:' '--at[wake time]:time:' \
+            '--prompt[prompt on wake]:prompt:' '--when-idle[close once the agent is idle]' ;;
+    ls) _arguments '--json[print JSON]' '--names[names for completion]' ;;
+    completion) _values shell nu zsh ;;
+  esac
+}
+_herdr_park "$@"
+'''
+
+
+def cmd_completion(args):
+    print(NU_COMPLETION if args.shell == "nu" else ZSH_COMPLETION, end="")
 
 
 def cmd_action_park(_args):
@@ -423,7 +511,7 @@ def cmd_form(_args):
 
 def cmd_picker(_args):
     recs = load_records()
-    cmd_ls(argparse.Namespace(json=False))
+    cmd_ls(argparse.Namespace(json=False, names=False))
     if not recs:
         input("\nEnter to close")
         return
@@ -453,18 +541,23 @@ def main():
 
     p = sub.add_parser("ls", help="list parked panes")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--names", action="store_true", help="name<TAB>description, for completions")
     p.set_defaults(fn=cmd_ls)
 
     p = sub.add_parser("wake", help="wake a parked pane now")
-    p.add_argument("name")
+    p.add_argument("name", nargs="?", help="name or number from ls; omit to pick")
     p.set_defaults(fn=cmd_wake)
 
     p = sub.add_parser("wake-due", help="wake every pane whose time has come")
     p.set_defaults(fn=cmd_wake_due)
 
     p = sub.add_parser("rm", help="forget a parked pane without waking it")
-    p.add_argument("name")
+    p.add_argument("name", nargs="?", help="name or number from ls; omit to pick")
     p.set_defaults(fn=cmd_rm)
+
+    p = sub.add_parser("completion", help="print shell completions")
+    p.add_argument("shell", choices=["nu", "zsh"])
+    p.set_defaults(fn=cmd_completion)
 
     p = sub.add_parser("close-later")
     p.add_argument("pane")

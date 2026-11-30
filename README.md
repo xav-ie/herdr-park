@@ -18,10 +18,12 @@ herdr-park park                                   # park this pane, wake by hand
 herdr-park park --pane wH:p7W --at 'thu 9am' --prompt 'Ask me whether the package arrived'
 herdr-park park --at +2h --when-idle              # from inside an agent: close once its turn ends
 herdr-park ls
-herdr-park wake <name>
-herdr-park rm <name>
+herdr-park wake <name or number>                  # no argument: the only parked pane, or pick one
+herdr-park rm <name or number>
 herdr-park wake-due                               # run this every few minutes from a timer
 ```
+
+Completions: zsh gets `_herdr-park` from `share/zsh/site-functions`; nushell loads `use <pkg>/share/herdr-park/herdr-park-completions.nu *`. Both complete parked names for `wake` and `rm`.
 
 Wake times take `+30m`, `+2h`, `+3d`, ISO times, or anything `date -d` understands.
 
