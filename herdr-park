@@ -189,7 +189,11 @@ def cmd_park(args):
     session = (pane.get("agent_session") or {}).get("value")
     agent = pane.get("agent") if session else None
 
+    if args.name and args.name.isdigit():
+        raise SystemExit("names can't be plain numbers; numbers mean positions in `herdr-park ls`")
     name = args.name or slug(tab.get("label") or pane_id)
+    if name.isdigit():
+        name = f"tab-{name}"
     base, n = name, 2
     while os.path.exists(record_path(name)):
         name, n = f"{base}-{n}", n + 1
@@ -346,13 +350,14 @@ def wake(rec):
 
 
 def get_record(name):
-    path = record_path(name)
-    if os.path.exists(path):
-        with open(path) as fh:
-            return json.load(fh)
     recs = load_records()
-    if name.isdigit() and 1 <= int(name) <= len(recs):
-        return recs[int(name) - 1]
+    if name.isdigit():
+        if 1 <= int(name) <= len(recs):
+            return recs[int(name) - 1]
+        raise SystemExit(f"no parked pane number {name}; see `herdr-park ls`")
+    for rec in recs:
+        if rec["name"] == name:
+            return rec
     raise SystemExit(f"nothing parked as {name}")
 
 
