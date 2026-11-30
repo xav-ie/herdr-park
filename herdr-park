@@ -225,6 +225,8 @@ def cmd_park(args):
     with open(record_path(name), "w") as fh:
         json.dump(rec, fh, indent=2)
 
+    if rec["wake_at"]:
+        schedule_exact(name, rec["wake_at"])
     when = f" until {rec['wake_at']}" if rec["wake_at"] else ""
     notify(f"Parked {name}{when}", rec["prompt"] or "")
     print(f"parked {name}{when}")
@@ -234,6 +236,33 @@ def cmd_park(args):
         spawn_detached([sys.argv[0], "close-later", pane_id, "idle" if agent else "now"])
     else:
         herdr_raw("pane", "close", pane_id)
+
+
+def unit_name(name):
+    return f"herdr-park-wake-{slug(name)}"
+
+
+def schedule_exact(name, wake_at):
+    if not shutil.which("systemd-run"):
+        return
+    when = dt.datetime.fromisoformat(wake_at).strftime("%Y-%m-%d %H:%M:%S")
+    subprocess.run(
+        [
+            "systemd-run", "--user", "--collect", "--quiet",
+            f"--unit={unit_name(name)}", f"--on-calendar={when}",
+            f"--setenv=HERDR_BIN_PATH={herdr_bin()}",
+            os.path.realpath(sys.argv[0]), "wake-due",
+        ],
+        check=False,
+    )
+
+
+def cancel_exact(name):
+    if shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "stop", f"{unit_name(name)}.timer"],
+            capture_output=True, check=False,
+        )
 
 
 def spawn_detached(argv):
@@ -343,6 +372,7 @@ def wake(rec):
             herdr_raw("pane", "run", pane_id, f"clear; {cat} {shlex.quote(path)}")
             time.sleep(1)
     notify(f"Woke {rec['name']}", rec.get("prompt") or rec.get("tab") or "")
+    cancel_exact(rec["name"])
     for p in (record_path(rec["name"]), screen_path(rec["name"])):
         if os.path.exists(p):
             os.remove(p)
@@ -418,6 +448,7 @@ def cmd_ls(args):
 
 def cmd_rm(args):
     name = pick_record(args.name, "forget")["name"]
+    cancel_exact(name)
     for p in (record_path(name), screen_path(name)):
         if os.path.exists(p):
             os.remove(p)
