@@ -1,21 +1,22 @@
 # herdr-park
 
-Park a [herdr](https://herdr.dev) pane to free its memory, and bring it back later on a timer or by hand.
+Park a [herdr](https://herdr.dev) tab (or a single pane) to free its memory, and bring it back later on a timer or by hand.
 
-Parking saves what herdr's own restart recovery restores, then closes the pane:
+Parking saves what herdr's own restart recovery restores for every pane in the tab, plus the tab's split layout, then closes the tab:
 
 - the pane's folder
 - its screen contents (shell panes)
 - its agent session (Claude panes resume with `claude --resume`, keeping flags like `--setting-sources`)
-- its place in the tab: the neighbor it was split from, the direction and the ratio
+- the tab's splits: directions, ratios and nesting
 
-On wake the pane splits back next to its old neighbor. If the neighbor is gone it joins the old tab, and if the tab is gone the tab is recreated with its old name. A wake prompt is sent to a resumed agent, so a parked session can come back and ask you something.
+On wake the tab is rebuilt with its old name and layout. A wake prompt goes to the focused agent pane, so a parked session can come back and ask you something. With `--single`, only one pane is parked; it wakes split next to its old neighbor, or in its old tab, or in a recreated tab.
 
 ## Use
 
 ```sh
-herdr-park park                                   # park this pane, wake by hand
-herdr-park park --pane wH:p7W --at 'thu 9am' --prompt 'Ask me whether the package arrived'
+herdr-park park                                   # park this tab, wake by hand
+herdr-park park --single                          # park only this pane
+herdr-park park --tab wH:t1X --at 'thu 9am' --prompt 'Ask me whether the package arrived'
 herdr-park park --at +2h --when-idle              # from inside an agent: close once its turn ends
 herdr-park ls
 herdr-park wake <name or number>                  # no argument: the only parked pane, or pick one
@@ -27,7 +28,7 @@ Completions: zsh gets `_herdr-park` from `share/zsh/site-functions`; nushell loa
 
 Wake times take `+30m`, `+2h`, `+3d`, ISO times, or anything `date -d` understands.
 
-Plugin actions: `xav-ie.herdr-park.park` opens a small form for the focused pane, `xav-ie.herdr-park.list` opens a picker to wake or forget parked panes. herdr plugins have no scheduler, so a timer has to call `herdr-park wake-due` (a systemd user timer or launchd agent every 5 minutes).
+Plugin actions: `xav-ie.herdr-park.park` opens a small form to park the focused tab, `xav-ie.herdr-park.list` opens a picker to wake or forget parked panes. herdr plugins have no scheduler, so a timer has to call `herdr-park wake-due` (a systemd user timer or launchd agent every 5 minutes).
 
 State lives in `$XDG_STATE_HOME/herdr-park` (one JSON record per parked pane, plus the saved screen for shells).
 

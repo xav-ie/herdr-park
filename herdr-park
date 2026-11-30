@@ -68,10 +68,6 @@ def record_path(name):
     return os.path.join(STATE_DIR, f"{name}.json")
 
 
-def screen_path(name):
-    return os.path.join(STATE_DIR, f"{name}.ansi")
-
-
 def load_records():
     if not os.path.isdir(STATE_DIR):
         return []
@@ -177,17 +173,75 @@ def claude_flags(pane_id):
     return []
 
 
+def capture_pane(pane, name, idx):
+    pane_id = pane["pane_id"]
+    session = (pane.get("agent_session") or {}).get("value")
+    agent = pane.get("agent") if session else None
+    entry = {
+        "pane_id": pane_id,
+        "cwd": pane.get("foreground_cwd") or pane.get("cwd"),
+        "agent": agent,
+        "agent_session": session,
+        "agent_flags": claude_flags(pane_id) if agent == "claude" else [],
+        "screen": None,
+    }
+    if not agent:
+        entry["screen"] = os.path.join(STATE_DIR, f"{name}.{idx}.ansi")
+        screen = herdr_raw(
+            "pane", "read", pane_id, "--source", "recent", "--format", "ansi",
+            "--lines", "200",
+        )
+        with open(entry["screen"], "w") as fh:
+            fh.write(screen)
+    return entry
+
+
+def layout_tree(pane_id):
+    layout = herdr("pane", "layout", "--pane", pane_id)["layout"]
+    rects = {p["pane_id"]: p["rect"] for p in layout["panes"]}
+    splits = layout.get("splits", [])
+
+    def build(ids):
+        if len(ids) == 1:
+            return {"pane": ids[0]}
+        box = {
+            "x": min(rects[i]["x"] for i in ids),
+            "y": min(rects[i]["y"] for i in ids),
+        }
+        box["width"] = max(rects[i]["x"] + rects[i]["width"] for i in ids) - box["x"]
+        box["height"] = max(rects[i]["y"] + rects[i]["height"] for i in ids) - box["y"]
+        for direction, pos, size in (("right", "x", "width"), ("down", "y", "height")):
+            for cut in sorted({rects[i][pos] for i in ids if rects[i][pos] > box[pos]}):
+                first = [i for i in ids if rects[i][pos] + rects[i][size] <= cut]
+                second = [i for i in ids if rects[i][pos] >= cut]
+                if first and second and len(first) + len(second) == len(ids):
+                    ratio = next(
+                        (sp["ratio"] for sp in splits
+                         if sp["rect"] == box and sp["direction"] == direction),
+                        (cut - box[pos]) / box[size],
+                    )
+                    return {
+                        "direction": direction,
+                        "ratio": round(ratio, 3),
+                        "first": build(first),
+                        "second": build(second),
+                    }
+        raise SystemExit("could not read this tab's layout")
+
+    return build(list(rects))
+
+
 def cmd_park(args):
     pane_id = args.pane or os.environ.get("HERDR_PANE_ID")
     if not pane_id:
         pane_id = herdr("pane", "current")["pane"]["pane_id"]
-    pane = find_pane(pane_id)
+    all_panes = herdr("pane", "list")["panes"]
+    pane = next((p for p in all_panes if p["pane_id"] == pane_id), None)
     if pane is None:
         raise SystemExit(f"no pane {pane_id}")
-    tab = herdr("tab", "get", pane["tab_id"])["tab"]
-    ws = herdr("workspace", "get", pane["workspace_id"])["workspace"]
-    session = (pane.get("agent_session") or {}).get("value")
-    agent = pane.get("agent") if session else None
+    tab_id = args.tab or pane["tab_id"]
+    tab = herdr("tab", "get", tab_id)["tab"]
+    ws = herdr("workspace", "get", tab["workspace_id"])["workspace"]
 
     if args.name and args.name.isdigit():
         raise SystemExit("names can't be plain numbers; numbers mean positions in `herdr-park ls`")
@@ -201,41 +255,56 @@ def cmd_park(args):
     os.makedirs(STATE_DIR, exist_ok=True)
     rec = {
         "name": name,
+        "kind": "pane" if args.single else "tab",
         "parked_at": dt.datetime.now().isoformat(timespec="seconds"),
         "wake_at": parse_when(args.at),
         "prompt": args.prompt,
-        "workspace_id": pane["workspace_id"],
+        "workspace_id": tab["workspace_id"],
         "workspace": ws.get("label"),
-        "tab_id": pane["tab_id"],
+        "tab_id": tab_id,
         "tab": tab.get("label"),
-        "pane_id": pane_id,
-        "cwd": pane.get("foreground_cwd") or pane.get("cwd"),
-        "neighbor": neighbor_of(pane_id) if tab.get("pane_count", 1) > 1 else None,
-        "agent": agent,
-        "agent_session": session,
-        "agent_flags": claude_flags(pane_id) if agent == "claude" else [],
     }
-    if not agent:
-        screen = herdr_raw(
-            "pane", "read", pane_id, "--source", "recent", "--format", "ansi",
-            "--lines", "200",
-        )
-        with open(screen_path(name), "w") as fh:
-            fh.write(screen)
+    if args.single:
+        rec["neighbor"] = neighbor_of(pane_id) if tab.get("pane_count", 1) > 1 else None
+        rec["panes"] = [capture_pane(pane, name, 0)]
+        tree = None
+    else:
+        members = [p for p in all_panes if p["tab_id"] == tab_id]
+        tree = layout_tree(members[0]["pane_id"])
+        rec["panes"] = [capture_pane(p, name, i) for i, p in enumerate(members)]
+        index = {p["pane_id"]: i for i, p in enumerate(members)}
+
+        def renumber(node):
+            if "pane" in node:
+                return {"pane": index[node["pane"]]}
+            return {**node, "first": renumber(node["first"]), "second": renumber(node["second"])}
+
+        rec["layout"] = renumber(tree)
+        focused = [i for i, p in enumerate(members) if p.get("focused")]
+        rec["focused"] = focused[0] if focused else 0
     with open(record_path(name), "w") as fh:
         json.dump(rec, fh, indent=2)
 
     if rec["wake_at"]:
         schedule_exact(name, rec["wake_at"])
     when = f" until {rec['wake_at']}" if rec["wake_at"] else ""
-    notify(f"Parked {name}{when}", rec["prompt"] or "")
-    print(f"parked {name}{when}")
+    what = "pane" if args.single else f"tab ({len(rec['panes'])} panes)"
+    notify(f"Parked {name}{when}", rec["prompt"] or what)
+    print(f"parked {what} as {name}{when}")
 
-    own = pane_id == os.environ.get("HERDR_PANE_ID")
-    if own or args.when_idle:
-        spawn_detached([sys.argv[0], "close-later", pane_id, "idle" if agent else "now"])
+    own = os.environ.get("HERDR_PANE_ID")
+    own_inside = own and any(e["pane_id"] == own for e in rec["panes"])
+    target = pane_id if args.single else tab_id
+    kind = "pane" if args.single else "tab"
+    if own_inside or args.when_idle:
+        watch = own if own_inside else pane_id
+        agent = next((e["agent"] for e in rec["panes"] if e["pane_id"] == watch), None)
+        spawn_detached(
+            [os.path.realpath(sys.argv[0]), "close-later", kind, target, watch,
+             "idle" if agent else "now"]
+        )
     else:
-        herdr_raw("pane", "close", pane_id)
+        herdr_raw(kind, "close", target)
 
 
 def unit_name(name):
@@ -251,6 +320,8 @@ def schedule_exact(name, wake_at):
             "systemd-run", "--user", "--collect", "--quiet",
             f"--unit={unit_name(name)}", f"--on-calendar={when}",
             f"--setenv=HERDR_BIN_PATH={herdr_bin()}",
+            *([f"--setenv=XDG_STATE_HOME={os.environ['XDG_STATE_HOME']}"]
+              if os.environ.get("XDG_STATE_HOME") else []),
             os.path.realpath(sys.argv[0]), "wake-due",
         ],
         check=False,
@@ -286,12 +357,11 @@ def cmd_close_later(args):
     if args.mode == "idle":
         time.sleep(3)
         herdr_raw(
-            "agent", "wait", args.pane, "--until", "idle", "--until", "blocked",
+            "agent", "wait", args.watch, "--until", "idle", "--until", "blocked",
             "--until", "done", "--timeout", "900000", check=False,
         )
     time.sleep(2)
-    if find_pane(args.pane):
-        herdr_raw("pane", "close", args.pane, check=False)
+    herdr_raw(args.kind, "close", args.target, check=False)
 
 
 def workspace_for(rec):
@@ -313,7 +383,7 @@ def place_pane(rec):
     if nb and nb["pane"] in ids:
         new = herdr(
             "pane", "split", nb["pane"], "--direction", nb["direction"],
-            "--ratio", str(nb["ratio"]), "--cwd", rec["cwd"], "--no-focus",
+            "--ratio", str(nb["ratio"]), "--cwd", rec["panes"][0]["cwd"], "--no-focus",
         )["pane"]["pane_id"]
         if not nb["after"]:
             herdr_raw(
@@ -330,11 +400,11 @@ def place_pane(rec):
     if same:
         host = next(p["pane_id"] for p in panes if p["tab_id"] == same[0]["tab_id"])
         return herdr(
-            "pane", "split", host, "--direction", "right", "--cwd", rec["cwd"],
+            "pane", "split", host, "--direction", "right", "--cwd", rec["panes"][0]["cwd"],
             "--no-focus",
         )["pane"]["pane_id"]
     created = herdr(
-        "tab", "create", "--workspace", ws, "--cwd", rec["cwd"],
+        "tab", "create", "--workspace", ws, "--cwd", rec["panes"][0]["cwd"],
         "--label", rec.get("tab") or rec["name"], "--no-focus",
     )
     return created["root_pane"]["pane_id"]
@@ -354,29 +424,82 @@ def wait_for_shell(pane_id, timeout=15):
         time.sleep(0.3)
 
 
-def wake(rec):
-    pane_id = place_pane(rec)
+def agent_name(name, i):
+    return f"park{i}-{re.sub(r'[^a-z0-9_-]', '-', name.lower())}"[:32].rstrip("-")
+
+
+def restore(entry, pane_id, name, prompt):
     wait_for_shell(pane_id)
-    if rec.get("agent") == "claude" and rec.get("agent_session"):
+    if entry.get("agent") == "claude" and entry.get("agent_session"):
         herdr_raw(
-            "agent", "start", rec["name"], "--kind", "claude", "--pane", pane_id,
+            "agent", "start", name, "--kind", "claude", "--pane", pane_id,
             "--timeout", "120000", "--",
-            *rec.get("agent_flags", []), "--resume", rec["agent_session"],
+            *entry.get("agent_flags", []), "--resume", entry["agent_session"],
         )
-        if rec.get("prompt"):
-            herdr_raw("agent", "prompt", pane_id, rec["prompt"])
+        if prompt:
+            herdr_raw("agent", "prompt", pane_id, prompt)
+        return True
+    if entry.get("screen") and os.path.exists(entry["screen"]):
+        cat = "^cat" if shell_name(pane_id) == "nu" else "cat"
+        herdr_raw("pane", "run", pane_id, f"clear; {cat} {shlex.quote(entry['screen'])}")
+    return False
+
+
+def build_tab(rec):
+    panes = rec["panes"]
+    created = herdr(
+        "tab", "create", "--workspace", workspace_for(rec),
+        "--cwd", panes[0]["cwd"], "--label", rec.get("tab") or rec["name"],
+        "--no-focus",
+    )
+    placed = {}
+
+    def grow(node, pane_id):
+        if "pane" in node:
+            placed[node["pane"]] = pane_id
+            return
+        leaf = node["second"]
+        while "pane" not in leaf:
+            leaf = leaf["first"]
+        new = herdr(
+            "pane", "split", pane_id, "--direction", node["direction"],
+            "--ratio", str(node["ratio"]), "--cwd", panes[leaf["pane"]]["cwd"],
+            "--no-focus",
+        )["pane"]["pane_id"]
+        grow(node["first"], pane_id)
+        grow(node["second"], new)
+
+    grow(rec["layout"], created["root_pane"]["pane_id"])
+    return placed
+
+
+def wake(rec):
+    name = rec["name"]
+    if rec.get("kind") == "tab":
+        placed = build_tab(rec)
+        order = sorted(placed, key=lambda i: i != rec.get("focused", 0))
+        prompted = False
+        for i in order:
+            entry = rec["panes"][i]
+            wants = rec.get("prompt") if not prompted else None
+            if restore(entry, placed[i], agent_name(name, i), wants) and wants:
+                prompted = True
+        result = placed[order[0]]
     else:
-        path = screen_path(rec["name"])
-        if os.path.exists(path):
-            cat = "^cat" if shell_name(pane_id) == "nu" else "cat"
-            herdr_raw("pane", "run", pane_id, f"clear; {cat} {shlex.quote(path)}")
-            time.sleep(1)
-    notify(f"Woke {rec['name']}", rec.get("prompt") or rec.get("tab") or "")
-    cancel_exact(rec["name"])
-    for p in (record_path(rec["name"]), screen_path(rec["name"])):
+        result = place_pane(rec)
+        restore(rec["panes"][0], result, agent_name(name, 0), rec.get("prompt"))
+    time.sleep(1)
+    notify(f"Woke {name}", rec.get("prompt") or rec.get("tab") or "")
+    cancel_exact(name)
+    forget_files(rec)
+    return result
+
+
+def forget_files(rec):
+    paths = [record_path(rec["name"])] + [e["screen"] for e in rec.get("panes", []) if e.get("screen")]
+    for p in paths:
         if os.path.exists(p):
             os.remove(p)
-    return pane_id
 
 
 def get_record(name):
@@ -424,6 +547,13 @@ def cmd_wake_due(_args):
                 print(f"{rec['name']}: {exc}", file=sys.stderr)
 
 
+def describe(rec):
+    kinds = [e.get("agent") or "shell" for e in rec.get("panes", [])]
+    if rec.get("kind") == "tab":
+        return f"tab:{len(kinds)}"
+    return kinds[0] if kinds else "?"
+
+
 def cmd_ls(args):
     recs = load_records()
     if args.json:
@@ -431,7 +561,7 @@ def cmd_ls(args):
         return
     if args.names:
         for i, r in enumerate(recs, 1):
-            kind = r.get("agent") or "shell"
+            kind = describe(r)
             when = r.get("wake_at") or "manual"
             print(f"{r['name']}\t{i} · {kind} · {when} · {r.get('workspace')}/{r.get('tab')}")
         return
@@ -439,7 +569,7 @@ def cmd_ls(args):
         print("nothing parked")
         return
     for i, r in enumerate(recs, 1):
-        kind = r.get("agent") or "shell"
+        kind = describe(r)
         when = r.get("wake_at") or "manual"
         print(f"{i:>2}. {r['name']:<28} {kind:<7} {when:<17} {r.get('workspace')}/{r.get('tab')}")
         if r.get("prompt"):
@@ -447,12 +577,10 @@ def cmd_ls(args):
 
 
 def cmd_rm(args):
-    name = pick_record(args.name, "forget")["name"]
-    cancel_exact(name)
-    for p in (record_path(name), screen_path(name)):
-        if os.path.exists(p):
-            os.remove(p)
-    print(f"forgot {name}")
+    rec = pick_record(args.name, "forget")
+    cancel_exact(rec["name"])
+    forget_files(rec)
+    print(f"forgot {rec['name']}")
 
 
 NU_COMPLETION = r'''def "nu-complete herdr-park parked" [] {
@@ -471,6 +599,8 @@ def "nu-complete herdr-park shells" [] { [nu zsh] }
 export extern "herdr-park" [command?: string@"nu-complete herdr-park commands"]
 export extern "herdr-park park" [
   --pane: string
+  --tab: string
+  --single
   --name: string
   --at: string
   --prompt: string
@@ -502,7 +632,7 @@ _herdr_park() {
   fi
   case $words[2] in
     wake|rm) _herdr_park_parked ;;
-    park) _arguments '--pane[pane id]:pane:' '--name[name]:name:' '--at[wake time]:time:' \
+    park) _arguments '--pane[pane whose tab to park]:pane:' '--tab[tab id]:tab:' '--single[park only the pane]' '--name[name]:name:' '--at[wake time]:time:' \
             '--prompt[prompt on wake]:prompt:' '--when-idle[close once the agent is idle]' ;;
     ls) _arguments '--json[print JSON]' '--names[names for completion]' ;;
     completion) _values shell nu zsh ;;
@@ -535,12 +665,13 @@ def cmd_form(_args):
     target = os.environ.get("HERDR_PARK_TARGET")
     if not target:
         raise SystemExit("no target pane")
-    print(f"Park pane {target}\n")
+    print(f"Park the tab holding pane {target}\n")
     name = input("Name (blank for tab name): ").strip() or None
     at = input("Wake at (blank = manual, e.g. +2h, 'thu 9am', 2026-12-03T09:00): ")
     prompt = input("Prompt on wake (blank for none): ").strip() or None
     ns = argparse.Namespace(
-        pane=target, name=name, at=at.strip() or None, prompt=prompt, when_idle=False
+        pane=target, tab=None, single=False, name=name, at=at.strip() or None,
+        prompt=prompt, when_idle=False,
     )
     cmd_park(ns)
 
@@ -567,8 +698,10 @@ def main():
     ap = argparse.ArgumentParser(prog="herdr-park", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("park", help="park a pane (default: this pane)")
-    p.add_argument("--pane")
+    p = sub.add_parser("park", help="park a tab (default: this tab)")
+    p.add_argument("--pane", help="pane whose tab to park")
+    p.add_argument("--tab", help="tab to park")
+    p.add_argument("--single", action="store_true", help="park only the pane, not its tab")
     p.add_argument("--name")
     p.add_argument("--at", help="wake time: +30m, +2h, +3d, ISO, or anything `date -d` reads")
     p.add_argument("--prompt", help="sent to a resumed agent on wake")
@@ -596,7 +729,9 @@ def main():
     p.set_defaults(fn=cmd_completion)
 
     p = sub.add_parser("close-later")
-    p.add_argument("pane")
+    p.add_argument("kind", choices=["pane", "tab"])
+    p.add_argument("target")
+    p.add_argument("watch")
     p.add_argument("mode", choices=["idle", "now"])
     p.set_defaults(fn=cmd_close_later)
 
