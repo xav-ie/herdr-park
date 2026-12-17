@@ -661,36 +661,390 @@ def cmd_action_list(_args):
     )
 
 
+def wake_presets(now=None):
+    now = (now or dt.datetime.now()).replace(second=0, microsecond=0)
+    nine = now.replace(hour=9, minute=0)
+    tomorrow = nine + dt.timedelta(days=1)
+    monday = nine + dt.timedelta(days=(7 - now.weekday()) or 7)
+    presets = [("manual", None), ("30m", now + dt.timedelta(minutes=30)), ("2h", now + dt.timedelta(hours=2))]
+    if now.hour < 17:
+        presets.append(("6pm", now.replace(hour=18, minute=0)))
+    presets.append(("tomorrow 9am", tomorrow))
+    if monday != tomorrow:
+        presets.append(("mon 9am", monday))
+    presets.append(("custom", "custom"))
+    return [(label, t.isoformat(timespec="minutes") if isinstance(t, dt.datetime) else t) for label, t in presets]
+
+
+def wrap_starts(text, width):
+    """Start offsets of each word-wrapped line; spaces stay at line ends so offsets map 1:1."""
+    starts, start = [0], 0
+    while len(text) - start > width:
+        cut = text.rfind(" ", start, start + width)
+        start = cut + 1 if cut >= start else start + width
+        starts.append(start)
+    return starts
+
+
+def edit_text(field, key):
+    """Apply one get_wch key to a {"buf", "pos"} text field; False if not a text key."""
+    import curses
+
+    buf, pos = field["buf"], field["pos"]
+    if key in (curses.KEY_LEFT, "\x02"):
+        pos = max(pos - 1, 0)
+    elif key in (curses.KEY_RIGHT, "\x06"):
+        pos = min(pos + 1, len(buf))
+    elif key in (curses.KEY_HOME, "\x01"):
+        pos = 0
+    elif key in (curses.KEY_END, "\x05"):
+        pos = len(buf)
+    elif key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+        buf, pos = buf[: max(pos - 1, 0)] + buf[pos:], max(pos - 1, 0)
+    elif key in (curses.KEY_DC, "\x04"):
+        buf = buf[:pos] + buf[pos + 1 :]
+    elif key == "\x15":
+        buf, pos = buf[pos:], 0
+    elif key == "\x0b":
+        buf = buf[:pos]
+    elif key == "\x17":
+        start = len(buf[:pos].rstrip().rsplit(" ", 1)[0]) if " " in buf[:pos].rstrip() else 0
+        buf, pos = buf[:start] + buf[pos:], start
+    elif isinstance(key, str) and key.isprintable():
+        buf, pos = buf[:pos] + key + buf[pos:], pos + 1
+    else:
+        return False
+    field["buf"], field["pos"] = buf, pos
+    return True
+
+
+def form_ui(scr, info):
+    import curses
+
+    curses.use_default_colors()
+    for i, fg in enumerate((curses.COLOR_MAGENTA, curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_GREEN), 1):
+        curses.init_pair(i, fg, -1)
+    accent, cyan, soon, danger, good = (curses.color_pair(i) for i in range(1, 6))
+    presets = wake_presets()
+    name, custom, prompt = ({"buf": "", "pos": 0} for _ in range(3))
+    wake_i, single, focus = 0, False, 0
+
+    def put(y, x, text, attr=0):
+        h, w = scr.getmaxyx()
+        if 0 <= y < h and 0 <= x < w:
+            scr.addnstr(y, x, text, w - x - (1 if y == h - 1 else 0), attr)
+
+    while True:
+        is_custom = presets[wake_i][1] == "custom"
+        fields = ["wake"] + (["custom"] if is_custom else []) + ["prompt"] + (["scope"] if info["panes"] > 1 else []) + ["name"]
+        focus = min(focus, len(fields) - 1)
+        cur = fields[focus]
+
+        errors = {}
+        if name["buf"].strip().isdigit():
+            errors["name"] = "names can't be plain numbers"
+        wake_at = presets[wake_i][1]
+        if is_custom:
+            wake_at = None
+            if custom["buf"].strip():
+                try:
+                    wake_at = parse_when(custom["buf"])
+                except SystemExit:
+                    errors["wake"] = "can't read that time"
+            else:
+                errors["wake"] = "type a time, e.g. +45m, fri 9am, 2026-12-03T09:00"
+        if wake_at and not errors.get("wake") and dt.datetime.fromisoformat(wake_at) <= dt.datetime.now():
+            errors["wake"] = "that time has passed"
+
+        scr.erase()
+        h, w = scr.getmaxyx()
+        lx, fx = 1, 10
+        fw = max(w - fx - 2, 10)
+        cursor = None
+        put(0, lx, "Park ", accent | curses.A_BOLD)
+        put(0, lx + 5, fit(f"{info['where']} · {info['panes']} pane{'s' if info['panes'] != 1 else ''}", w - 8), cyan)
+
+        def label(y, text, key):
+            put(y, lx, text, (accent | curses.A_BOLD) if cur == key else curses.A_DIM)
+
+        def text_row(y, field, key, placeholder):
+            nonlocal cursor
+            buf, pos = field["buf"], field["pos"]
+            start = max(0, pos - fw + 1)
+            if buf:
+                put(y, fx, buf[start : start + fw], curses.A_UNDERLINE if cur == key else 0)
+            else:
+                put(y, fx, fit(placeholder, fw), curses.A_DIM)
+            if cur == key:
+                cursor = (y, fx + pos - start)
+
+        y = 2
+        label(y, "Wake", "wake")
+        x = fx
+        for i, (lbl, _) in enumerate(presets):
+            chip = f" {lbl} "
+            if x + len(chip) > w - 1:
+                y, x = y + 1, fx
+            on = i == wake_i
+            attr = (curses.A_REVERSE | curses.A_BOLD | (accent if cur == "wake" else 0)) if on else curses.A_DIM
+            put(y, x, chip, attr)
+            x += len(chip) + 1
+        if is_custom:
+            y += 1
+            put(y, fx, "at ", curses.A_DIM)
+            fw_saved, fx_saved = fw, fx
+            fx, fw = fx + 3, fw - 3
+            text_row(y, custom, "custom", "+45m, fri 9am, 2026-12-03T09:00")
+            fx, fw = fx_saved, fw_saved
+        y += 1
+        if errors.get("wake"):
+            put(y, fx, f"✗ {errors['wake']}", danger)
+        elif wake_at:
+            stamp = dt.datetime.fromisoformat(wake_at).strftime("%a %b %-d %H:%M")
+            put(y, fx, f"→ {stamp}  ({until(wake_at)})", soon)
+        else:
+            put(y, fx, "→ stays parked until you wake it", curses.A_DIM)
+        y += 2
+
+        label(y, "Prompt", "prompt")
+        below = 3 + 2 + (2 if "scope" in fields else 0) + (1 if errors.get("name") else 0)
+        box_h = max(1, min(6, h - y - below))
+        buf, pos = prompt["buf"], prompt["pos"]
+        starts = wrap_starts(buf, fw)
+        crow = max(i for i, s in enumerate(starts) if s <= pos)
+        if pos - starts[crow] >= fw:
+            starts.append(pos)
+            crow += 1
+        first = max(0, crow - box_h + 1)
+        if not buf:
+            put(y, fx, "sent to the resumed agent on wake (optional)", curses.A_DIM)
+        for r in range(box_h):
+            i = first + r
+            if i < len(starts) and buf:
+                end = starts[i + 1] if i + 1 < len(starts) else len(buf)
+                put(y + r, fx, buf[starts[i] : end], curses.A_UNDERLINE if cur == "prompt" else 0)
+        if cur == "prompt":
+            cursor = (y + crow - first, fx + pos - starts[crow])
+        y += box_h + 1
+
+        if "scope" in fields:
+            label(y, "Park", "scope")
+            x = fx
+            for opt, lbl in ((False, f"whole tab ({info['panes']} panes)"), (True, "this pane only")):
+                mark = "●" if single == opt else "○"
+                attr = (accent | curses.A_BOLD) if single == opt and cur == "scope" else 0 if single == opt else curses.A_DIM
+                put(y, x, f"{mark} {lbl}", attr)
+                x += len(lbl) + 5
+            y += 2
+
+        label(y, "Name", "name")
+        text_row(y, name, "name", info["default_name"])
+        if errors.get("name"):
+            put(y + 1, fx, f"✗ {errors['name']}", danger)
+
+        hint = {"wake": "←/→ pick", "scope": "←/→ pick"}.get(cur, "type to edit")
+        ok = not errors
+        put(h - 1, lx, f"enter park · tab/↓ next · {hint} · esc cancel", curses.A_DIM)
+        if not ok:
+            put(h - 1, w - 12, "fix ✗ above", danger)
+        if cursor:
+            curses.curs_set(1)
+            scr.move(*cursor)
+        else:
+            curses.curs_set(0)
+        scr.refresh()
+
+        key = scr.get_wch()
+        if key == curses.KEY_RESIZE:
+            continue
+        if key == "\x1b":
+            return None
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            if ok:
+                return {
+                    "name": name["buf"].strip() or None,
+                    "at": wake_at,
+                    "prompt": prompt["buf"].strip() or None,
+                    "single": single,
+                }
+            continue
+        if key in ("\t", curses.KEY_DOWN):
+            focus = (focus + 1) % len(fields)
+        elif key in (curses.KEY_BTAB, curses.KEY_UP):
+            focus = (focus - 1) % len(fields)
+        elif cur == "wake" and key in (curses.KEY_LEFT, curses.KEY_RIGHT, "h", "l"):
+            wake_i = (wake_i + (1 if key in (curses.KEY_RIGHT, "l") else -1)) % len(presets)
+        elif cur == "scope" and key in (curses.KEY_LEFT, curses.KEY_RIGHT, "h", "l", " "):
+            single = not single
+        elif cur in ("name", "custom", "prompt"):
+            edit_text({"name": name, "custom": custom, "prompt": prompt}[cur], key)
+
+
 def cmd_form(_args):
+    import curses
+
     target = os.environ.get("HERDR_PARK_TARGET")
     if not target:
         raise SystemExit("no target pane")
-    print(f"Park the tab holding pane {target}\n")
-    name = input("Name (blank for tab name): ").strip() or None
-    at = input("Wake at (blank = manual, e.g. +2h, 'thu 9am', 2026-12-03T09:00): ")
-    prompt = input("Prompt on wake (blank for none): ").strip() or None
-    ns = argparse.Namespace(
-        pane=target, tab=None, single=False, name=name, at=at.strip() or None,
-        prompt=prompt, when_idle=False,
-    )
+    pane = find_pane(target) or {}
+    tab = herdr("tab", "get", pane["tab_id"])["tab"] if pane.get("tab_id") else {}
+    ws = herdr("workspace", "get", tab["workspace_id"])["workspace"] if tab.get("workspace_id") else {}
+    default = slug(tab.get("label") or target)
+    info = {
+        "where": f"{ws.get('label') or '?'}/{tab.get('label') or '?'}",
+        "panes": tab.get("pane_count", 1),
+        "default_name": f"tab-{default}" if default.isdigit() else default,
+    }
+    os.environ.setdefault("ESCDELAY", "25")
+    got = curses.wrapper(form_ui, info)
+    if not got:
+        return
+    ns = argparse.Namespace(pane=target, tab=None, when_idle=False, **got)
     cmd_park(ns)
 
 
+def until(wake_at, now=None):
+    if not wake_at:
+        return "manual"
+    secs = (dt.datetime.fromisoformat(wake_at) - (now or dt.datetime.now())).total_seconds()
+    if secs <= 0:
+        return "due"
+    mins = int(secs // 60)
+    days, hours, mins = mins // 1440, mins // 60 % 24, mins % 60
+    if days:
+        return f"in {days}d {hours}h" if hours else f"in {days}d"
+    if hours:
+        return f"in {hours}h {mins}m" if mins else f"in {hours}h"
+    return f"in {max(mins, 1)}m"
+
+
+def pane_count(rec):
+    n = len(rec.get("panes", [])) or 1
+    return f"{n} pane" if n == 1 else f"{n} panes"
+
+
+def fit(text, width):
+    text = " ".join(str(text).split())
+    if width <= 0:
+        return ""
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def picker_ui(scr, recs):
+    import curses
+    import textwrap
+
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, fg in enumerate((curses.COLOR_MAGENTA, curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+        curses.init_pair(i, fg, -1)
+    accent, info, soon, danger = (curses.color_pair(i) for i in range(1, 5))
+    sel, top, confirm = 0, 0, False
+
+    def put(y, x, text, attr=0):
+        h, w = scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            scr.addnstr(y, x, text, w - x - (1 if y == h - 1 else 0), attr)
+
+    while True:
+        scr.erase()
+        h, w = scr.getmaxyx()
+        now = dt.datetime.now()
+        put(0, 1, f"Parked tabs ({len(recs)})", accent | curses.A_BOLD)
+        if not recs:
+            put(2, 1, "Nothing parked.", curses.A_DIM)
+            put(h - 1, 1, "q close", curses.A_DIM)
+            scr.refresh()
+            if scr.getch() != curses.KEY_RESIZE:
+                return None
+            continue
+
+        name_w = min(max(len(r["name"]) for r in recs), max(12, w // 3))
+        list_h = max(1, min(len(recs), (h - 4) // 2))
+        top = min(max(top, sel - list_h + 1), sel)
+        for row, i in enumerate(range(top, min(top + list_h, len(recs)))):
+            r = recs[i]
+            y, mark = 2 + row, i == sel
+            when = until(r.get("wake_at"), now)
+            when_attr = danger if when == "due" else soon if when != "manual" else curses.A_DIM
+            base = curses.A_REVERSE | curses.A_BOLD if mark else 0
+            line = f" {'›' if mark else ' '} {fit(r['name'], name_w):<{name_w}}  "
+            put(y, 0, " " * (w - 1), base)
+            put(y, 0, line, base)
+            x = len(line)
+            put(y, x, f"{when:<10}", base or when_attr)
+            put(y, x + 11, f"{pane_count(r):<8}", base or curses.A_DIM)
+            put(y, x + 20, fit(f"{r.get('workspace')}/{r.get('tab')}", w - x - 21), base or info)
+
+        r = recs[sel]
+        y = 3 + list_h
+        put(y, 1, "─" * (w - 3), curses.A_DIM)
+        y += 1
+        wake_at = r.get("wake_at")
+        stamp = dt.datetime.fromisoformat(wake_at).strftime("%a %b %-d %H:%M") if wake_at else "by hand"
+        for label, value, attr in (
+            ("tab", f"{r.get('workspace')}/{r.get('tab')}", info),
+            ("wakes", f"{stamp}  ({until(wake_at, now)})" if wake_at else stamp, 0),
+        ):
+            put(y, 1, f"{label:<7}", curses.A_DIM)
+            put(y, 9, fit(value, w - 10), attr)
+            y += 1
+        prompt = r.get("prompt")
+        put(y, 1, "prompt", curses.A_DIM)
+        if not prompt:
+            put(y, 9, "none", curses.A_DIM)
+        else:
+            lines = []
+            for para in prompt.strip().split("\n"):
+                lines += textwrap.wrap(para, max(10, w - 10)) or [""]
+            room = h - 2 - y
+            if len(lines) > room:
+                lines = lines[: max(room - 1, 0)] + [f"… {len(lines) - room + 1} more lines"]
+            for ln in lines:
+                put(y, 9, ln, curses.A_DIM if ln.startswith("… ") else 0)
+                y += 1
+
+        if confirm:
+            put(h - 1, 1, f"Forget {r['name']} without waking it? y/n", danger | curses.A_BOLD)
+        else:
+            put(h - 1, 1, "enter wake · d forget · j/k move · q close", curses.A_DIM)
+        scr.refresh()
+
+        key = scr.getch()
+        if confirm:
+            confirm = False
+            if key in (ord("y"), ord("Y")):
+                return ("forget", r)
+        elif key in (ord("q"), 27):
+            return None
+        elif key in (curses.KEY_DOWN, ord("j"), 14):
+            sel = (sel + 1) % len(recs)
+        elif key in (curses.KEY_UP, ord("k"), 16):
+            sel = (sel - 1) % len(recs)
+        elif key in (curses.KEY_HOME, ord("g")):
+            sel = 0
+        elif key in (curses.KEY_END, ord("G")):
+            sel = len(recs) - 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return ("wake", r)
+        elif key in (ord("d"), curses.KEY_DC):
+            confirm = True
+        elif ord("1") <= key <= ord("9") and key - ord("1") < len(recs):
+            sel = key - ord("1")
+
+
 def cmd_picker(_args):
-    recs = load_records()
-    cmd_ls(argparse.Namespace(json=False, names=False))
-    if not recs:
-        input("\nEnter to close")
-        return
-    choice = input("\nNumber to wake now, d<number> to forget, blank to close: ").strip()
+    import curses
+
+    os.environ.setdefault("ESCDELAY", "25")
+    choice = curses.wrapper(picker_ui, load_records())
     if not choice:
         return
-    forget = choice.startswith("d")
-    idx = int(choice.lstrip("d")) - 1
-    rec = recs[idx]
-    if forget:
+    verb, rec = choice
+    if verb == "forget":
         cmd_rm(argparse.Namespace(name=rec["name"]))
     else:
+        print(f"waking {rec['name']}…")
         wake(rec)
 
 
