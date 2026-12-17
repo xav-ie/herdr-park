@@ -676,21 +676,148 @@ def cmd_form(_args):
     cmd_park(ns)
 
 
+def until(wake_at, now=None):
+    if not wake_at:
+        return "manual"
+    secs = (dt.datetime.fromisoformat(wake_at) - (now or dt.datetime.now())).total_seconds()
+    if secs <= 0:
+        return "due"
+    mins = int(secs // 60)
+    days, hours, mins = mins // 1440, mins // 60 % 24, mins % 60
+    if days:
+        return f"in {days}d {hours}h" if hours else f"in {days}d"
+    if hours:
+        return f"in {hours}h {mins}m" if mins else f"in {hours}h"
+    return f"in {max(mins, 1)}m"
+
+
+def pane_count(rec):
+    n = len(rec.get("panes", [])) or 1
+    return f"{n} pane" if n == 1 else f"{n} panes"
+
+
+def fit(text, width):
+    text = " ".join(str(text).split())
+    if width <= 0:
+        return ""
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def picker_ui(scr, recs):
+    import curses
+    import textwrap
+
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, fg in enumerate((curses.COLOR_MAGENTA, curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+        curses.init_pair(i, fg, -1)
+    accent, info, soon, danger = (curses.color_pair(i) for i in range(1, 5))
+    sel, top, confirm = 0, 0, False
+
+    def put(y, x, text, attr=0):
+        h, w = scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            scr.addnstr(y, x, text, w - x - (1 if y == h - 1 else 0), attr)
+
+    while True:
+        scr.erase()
+        h, w = scr.getmaxyx()
+        now = dt.datetime.now()
+        put(0, 1, f"Parked tabs ({len(recs)})", accent | curses.A_BOLD)
+        if not recs:
+            put(2, 1, "Nothing parked.", curses.A_DIM)
+            put(h - 1, 1, "q close", curses.A_DIM)
+            scr.refresh()
+            if scr.getch() != curses.KEY_RESIZE:
+                return None
+            continue
+
+        name_w = min(max(len(r["name"]) for r in recs), max(12, w // 3))
+        list_h = max(1, min(len(recs), (h - 4) // 2))
+        top = min(max(top, sel - list_h + 1), sel)
+        for row, i in enumerate(range(top, min(top + list_h, len(recs)))):
+            r = recs[i]
+            y, mark = 2 + row, i == sel
+            when = until(r.get("wake_at"), now)
+            when_attr = danger if when == "due" else soon if when != "manual" else curses.A_DIM
+            base = curses.A_REVERSE | curses.A_BOLD if mark else 0
+            line = f" {'›' if mark else ' '} {fit(r['name'], name_w):<{name_w}}  "
+            put(y, 0, " " * (w - 1), base)
+            put(y, 0, line, base)
+            x = len(line)
+            put(y, x, f"{when:<10}", base or when_attr)
+            put(y, x + 11, f"{pane_count(r):<8}", base or curses.A_DIM)
+            put(y, x + 20, fit(f"{r.get('workspace')}/{r.get('tab')}", w - x - 21), base or info)
+
+        r = recs[sel]
+        y = 3 + list_h
+        put(y, 1, "─" * (w - 3), curses.A_DIM)
+        y += 1
+        wake_at = r.get("wake_at")
+        stamp = dt.datetime.fromisoformat(wake_at).strftime("%a %b %-d %H:%M") if wake_at else "by hand"
+        for label, value, attr in (
+            ("tab", f"{r.get('workspace')}/{r.get('tab')}", info),
+            ("wakes", f"{stamp}  ({until(wake_at, now)})" if wake_at else stamp, 0),
+        ):
+            put(y, 1, f"{label:<7}", curses.A_DIM)
+            put(y, 9, fit(value, w - 10), attr)
+            y += 1
+        prompt = r.get("prompt")
+        put(y, 1, "prompt", curses.A_DIM)
+        if not prompt:
+            put(y, 9, "none", curses.A_DIM)
+        else:
+            lines = []
+            for para in prompt.strip().split("\n"):
+                lines += textwrap.wrap(para, max(10, w - 10)) or [""]
+            room = h - 2 - y
+            if len(lines) > room:
+                lines = lines[: max(room - 1, 0)] + [f"… {len(lines) - room + 1} more lines"]
+            for ln in lines:
+                put(y, 9, ln, curses.A_DIM if ln.startswith("… ") else 0)
+                y += 1
+
+        if confirm:
+            put(h - 1, 1, f"Forget {r['name']} without waking it? y/n", danger | curses.A_BOLD)
+        else:
+            put(h - 1, 1, "enter wake · d forget · j/k move · q close", curses.A_DIM)
+        scr.refresh()
+
+        key = scr.getch()
+        if confirm:
+            confirm = False
+            if key in (ord("y"), ord("Y")):
+                return ("forget", r)
+        elif key in (ord("q"), 27):
+            return None
+        elif key in (curses.KEY_DOWN, ord("j"), 14):
+            sel = (sel + 1) % len(recs)
+        elif key in (curses.KEY_UP, ord("k"), 16):
+            sel = (sel - 1) % len(recs)
+        elif key in (curses.KEY_HOME, ord("g")):
+            sel = 0
+        elif key in (curses.KEY_END, ord("G")):
+            sel = len(recs) - 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return ("wake", r)
+        elif key in (ord("d"), curses.KEY_DC):
+            confirm = True
+        elif ord("1") <= key <= ord("9") and key - ord("1") < len(recs):
+            sel = key - ord("1")
+
+
 def cmd_picker(_args):
-    recs = load_records()
-    cmd_ls(argparse.Namespace(json=False, names=False))
-    if not recs:
-        input("\nEnter to close")
-        return
-    choice = input("\nNumber to wake now, d<number> to forget, blank to close: ").strip()
+    import curses
+
+    os.environ.setdefault("ESCDELAY", "25")
+    choice = curses.wrapper(picker_ui, load_records())
     if not choice:
         return
-    forget = choice.startswith("d")
-    idx = int(choice.lstrip("d")) - 1
-    rec = recs[idx]
-    if forget:
+    verb, rec = choice
+    if verb == "forget":
         cmd_rm(argparse.Namespace(name=rec["name"]))
     else:
+        print(f"waking {rec['name']}…")
         wake(rec)
 
 
