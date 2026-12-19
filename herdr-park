@@ -22,6 +22,10 @@ STATE_DIR = os.path.join(
     "herdr-park",
 )
 PLUGIN_ID = "xav-ie.herdr-park"
+HOME = os.path.expanduser("~")
+# Version of what `export` writes and `import` reads; bump on any change a
+# reader of an older version would get wrong.
+FORMAT = 1
 CLAUDE_KEEP_VALUE_FLAGS = {
     "--setting-sources",
     "--model",
@@ -289,14 +293,16 @@ def cmd_park(args):
         schedule_exact(name, rec["wake_at"])
     when = f" until {rec['wake_at']}" if rec["wake_at"] else ""
     what = "pane" if args.single else f"tab ({len(rec['panes'])} panes)"
-    notify(f"Parked {name}{when}", rec["prompt"] or what)
-    print(f"parked {what} as {name}{when}")
+    if not getattr(args, "json", False):
+        notify(f"Parked {name}{when}", rec["prompt"] or what)
+        print(f"parked {what} as {name}{when}")
 
     own = os.environ.get("HERDR_PANE_ID")
     own_inside = own and any(e["pane_id"] == own for e in rec["panes"])
     target = pane_id if args.single else tab_id
     kind = "pane" if args.single else "tab"
-    if own_inside or args.when_idle:
+    later = bool(own_inside or args.when_idle)
+    if later:
         watch = own if own_inside else pane_id
         agent = next((e["agent"] for e in rec["panes"] if e["pane_id"] == watch), None)
         spawn_detached(
@@ -305,6 +311,12 @@ def cmd_park(args):
         )
     else:
         herdr_raw(kind, "close", target)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "name": name,
+            "panes": [e["pane_id"] for e in rec["panes"]],
+            "closing": "later" if later else "done",
+        }))
 
 
 def unit_name(name):
@@ -583,6 +595,91 @@ def cmd_rm(args):
     print(f"forgot {rec['name']}")
 
 
+def to_home(path):
+    """/home/me/x -> ~/x, so the path names the same folder on another host."""
+    if path and (path == HOME or path.startswith(HOME + os.sep)):
+        return "~" + path[len(HOME):]
+    return path
+
+
+def from_home(path):
+    return os.path.expanduser(path) if path and path.startswith("~") else path
+
+
+def portable_flags(flags):
+    """Claude flags with home paths made relative and host-only store paths dropped."""
+    out, i = [], 0
+    while i < len(flags):
+        tok = flags[i]
+        if tok in CLAUDE_KEEP_VALUE_FLAGS and i + 1 < len(flags):
+            if not flags[i + 1].startswith("/nix/store/"):
+                out += [tok, to_home(flags[i + 1])]
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def cmd_export(args):
+    rec = json.loads(json.dumps(get_record(args.name)))
+    for entry in rec["panes"]:
+        screen = entry.get("screen")
+        entry["screen_text"] = None
+        if screen and os.path.exists(screen):
+            with open(screen) as fh:
+                entry["screen_text"] = fh.read()
+        entry.pop("screen", None)
+        if args.portable:
+            entry["cwd"] = to_home(entry.get("cwd"))
+            entry["agent_flags"] = portable_flags(entry.get("agent_flags") or [])
+    if args.portable:
+        # Ids belong to this herdr; wake matches the workspace by label instead.
+        rec.update(workspace_id=None, tab_id=None, neighbor=None)
+    print(json.dumps({"format": FORMAT, "record": rec}, indent=2))
+
+
+def cmd_import(args):
+    data = json.load(sys.stdin)
+    if data.get("format") != FORMAT:
+        raise SystemExit(
+            f"record format {data.get('format')!r} is not {FORMAT}, the one this herdr-park reads; "
+            "update herdr-park on both sides"
+        )
+    rec = data["record"]
+    if args.at:
+        rec["wake_at"] = parse_when(args.at)
+    base = rec.get("name") or "imported"
+    name, n = base, 2
+    while os.path.exists(record_path(name)):
+        name, n = f"{base}-{n}", n + 1
+    rec["name"] = name
+    os.makedirs(STATE_DIR, exist_ok=True)
+    for i, entry in enumerate(rec["panes"]):
+        cwd = from_home(entry.get("cwd")) or HOME
+        while not os.path.isdir(cwd) and cwd not in (HOME, os.sep):
+            cwd = os.path.dirname(cwd)
+        entry["cwd"] = cwd if os.path.isdir(cwd) else HOME
+        entry["agent_flags"] = [from_home(f) for f in entry.get("agent_flags") or []]
+        text = entry.pop("screen_text", None)
+        entry["screen"] = None
+        if text is not None:
+            entry["screen"] = os.path.join(STATE_DIR, f"{name}.{i}.ansi")
+            with open(entry["screen"], "w") as fh:
+                fh.write(text)
+    with open(record_path(name), "w") as fh:
+        json.dump(rec, fh, indent=2)
+    out = {"name": name, "wake_at": rec.get("wake_at"), "woke": None}
+    if rec.get("wake_at"):
+        schedule_exact(name, rec["wake_at"])
+    elif args.wake:
+        try:
+            out["woke"] = wake(rec)
+        except Exception as exc:
+            out["error"] = str(exc)[:300]
+    print(json.dumps(out))
+
+
 NU_COMPLETION = r'''def "nu-complete herdr-park parked" [] {
   ^herdr-park ls --names | lines | where $it != "" | each {|l|
     let parts = ($l | split row "\t")
@@ -591,7 +688,7 @@ NU_COMPLETION = r'''def "nu-complete herdr-park parked" [] {
 }
 
 def "nu-complete herdr-park commands" [] {
-  [park ls wake wake-due rm completion]
+  [park ls wake wake-due rm export import completion]
 }
 
 def "nu-complete herdr-park shells" [] { [nu zsh] }
@@ -605,8 +702,11 @@ export extern "herdr-park park" [
   --at: string
   --prompt: string
   --when-idle
+  --json
 ]
 export extern "herdr-park ls" [--json --names]
+export extern "herdr-park export" [name: string@"nu-complete herdr-park parked" --portable]
+export extern "herdr-park import" [--wake --at: string]
 export extern "herdr-park wake" [name?: string@"nu-complete herdr-park parked"]
 export extern "herdr-park rm" [name?: string@"nu-complete herdr-park parked"]
 export extern "herdr-park wake-due" []
@@ -625,15 +725,17 @@ _herdr_park_parked() {
 _herdr_park() {
   local -a cmds
   cmds=(park:'park a pane' ls:'list parked panes' wake:'wake a parked pane now'
-        wake-due:'wake panes that are due' rm:'forget a parked pane' completion:'print completions')
+        wake-due:'wake panes that are due' rm:'forget a parked pane'
+        export:'print a parked record as JSON' import:'park a record read as JSON' completion:'print completions')
   if (( CURRENT == 2 )); then
     _describe command cmds
     return
   fi
   case $words[2] in
-    wake|rm) _herdr_park_parked ;;
+    wake|rm|export) _herdr_park_parked; _arguments '--portable[paths relative to home]' ;;
+    import) _arguments '--wake[wake it at once]' '--at[wake time]:time:' ;;
     park) _arguments '--pane[pane whose tab to park]:pane:' '--tab[tab id]:tab:' '--single[park only the pane]' '--name[name]:name:' '--at[wake time]:time:' \
-            '--prompt[prompt on wake]:prompt:' '--when-idle[close once the agent is idle]' ;;
+            '--prompt[prompt on wake]:prompt:' '--when-idle[close once the agent is idle]' '--json[print the result as JSON]' ;;
     ls) _arguments '--json[print JSON]' '--names[names for completion]' ;;
     completion) _values shell nu zsh ;;
   esac
@@ -1060,7 +1162,19 @@ def main():
     p.add_argument("--at", help="wake time: +30m, +2h, +3d, ISO, or anything `date -d` reads")
     p.add_argument("--prompt", help="sent to a resumed agent on wake")
     p.add_argument("--when-idle", action="store_true", help="close once the agent is idle")
+    p.add_argument("--json", action="store_true", help="print name, pane ids and closing state as JSON, no notification")
     p.set_defaults(fn=cmd_park)
+
+    p = sub.add_parser("export", help="print a parked record as JSON, screens included")
+    p.add_argument("name", help="name or number from ls")
+    p.add_argument("--portable", action="store_true",
+                   help="paths relative to $HOME and herdr ids dropped, for another host")
+    p.set_defaults(fn=cmd_export)
+
+    p = sub.add_parser("import", help="park a record read as JSON from stdin (what export prints)")
+    p.add_argument("--wake", action="store_true", help="wake it at once unless it has a wake time")
+    p.add_argument("--at", help="wake time, replacing the record's")
+    p.set_defaults(fn=cmd_import)
 
     p = sub.add_parser("ls", help="list parked panes")
     p.add_argument("--json", action="store_true")

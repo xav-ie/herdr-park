@@ -24,6 +24,24 @@ herdr-park rm <name or number>
 herdr-park wake-due                               # run this every few minutes from a timer
 ```
 
+## Export and import
+
+```sh
+herdr-park export review-api --portable > review-api.json   # screens inline, paths relative to $HOME
+herdr-park import --wake < review-api.json                  # park it here and wake it now
+herdr-park park --json                                      # {"name", "panes", "closing": "done"|"later"}
+```
+
+`export` and `import` move a parked record between hosts or into a backup; [herdr-send](https://github.com/xav-ie/herdr-send) builds on them. The JSON is versioned: `{"format": 1, "record": {...}}`, and `import` refuses a format it doesn't know, so two hosts running different herdr-park versions fail loudly instead of waking something half right.
+
+The fields other tools may read or rewrite between export and import, stable within a format version:
+
+- `record.name`, `record.wake_at`, `record.prompt`, `record.tab`, `record.workspace`
+- `record.panes[].cwd`: the folder a pane wakes in (`~/...` after `--portable`; `import` expands it, and falls back to the nearest existing parent)
+- `record.panes[].agent`, `record.panes[].agent_session`: `claude` and its session id when the pane resumes an agent
+
+Everything else is herdr-park's own and may change with the format.
+
 Completions: zsh gets `_herdr-park` from `share/zsh/site-functions`; nushell loads `use <pkg>/share/herdr-park/herdr-park-completions.nu *`. Both complete parked names for `wake` and `rm`.
 
 Wake times take `+30m`, `+2h`, `+3d`, ISO times, or anything `date -d` understands.
