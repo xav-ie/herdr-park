@@ -18,7 +18,7 @@ herdr-park park                                   # park this tab, wake by hand
 herdr-park park --single                          # park only this pane
 herdr-park park --tab wH:t1X --at 'thu 9am' --prompt 'Ask me whether the package arrived'
 herdr-park park --at +2h --when-idle              # from inside an agent: close once its turn ends
-herdr-park ls
+herdr-park ls                                     # soonest wake first, tabs woken by hand last
 herdr-park wake <name or number>                  # no argument: the only parked pane, or pick one
 herdr-park rm <name or number>
 herdr-park wake-due                               # run this every few minutes from a timer
@@ -46,7 +46,7 @@ Completions: zsh gets `_herdr-park` from `share/zsh/site-functions`; nushell loa
 
 Wake times take `+30m`, `+2h`, `+3d`, ISO times, or anything `date -d` understands.
 
-Plugin actions: `xav-ie.herdr-park.park` opens a small form to park the focused tab, `xav-ie.herdr-park.list` opens a picker to wake or forget parked panes. herdr plugins have no scheduler, so a timer has to call `herdr-park wake-due` (a systemd user timer or launchd agent every 5 minutes).
+Plugin actions: `xav-ie.herdr-park.park` opens a small form to park the focused tab, `xav-ie.herdr-park.list` opens a picker to wake or forget parked panes. In the picker, `/` searches names, tabs, folders, agents and prompts (every word has to match), and ←/→ cycle the order: wake time, newest parked, oldest parked, name. herdr plugins have no scheduler, so a timer has to call `herdr-park wake-due` (a systemd user timer or launchd agent every 5 minutes).
 
 State lives in `$XDG_STATE_HOME/herdr-park` (one JSON record per parked pane, plus the saved screen for shells).
 
