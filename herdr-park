@@ -72,15 +72,39 @@ def record_path(name):
     return os.path.join(STATE_DIR, f"{name}.json")
 
 
+def wake_order(rec):
+    """Soonest wake first; tabs woken by hand last, newest parked first among them."""
+    wake_at = rec.get("wake_at")
+    when = dt.datetime.fromisoformat(wake_at).timestamp() if wake_at else 0.0
+    return (wake_at is None, when, -parked_ts(rec))
+
+
+def parked_ts(rec):
+    try:
+        return dt.datetime.fromisoformat(rec.get("parked_at") or "").timestamp()
+    except ValueError:
+        return 0.0
+
+
+# Picker sort orders, cycled with ←/→ (h/l); the first is the default everywhere.
+SORTS = (
+    ("wake time", lambda recs: sorted(recs, key=wake_order)),
+    ("newest parked", lambda recs: sorted(recs, key=parked_ts, reverse=True)),
+    ("oldest parked", lambda recs: sorted(recs, key=parked_ts)),
+    ("name", lambda recs: sorted(recs, key=lambda r: r["name"])),
+)
+
+
 def load_records():
+    """Every parked record, soonest wake first (the order `ls` numbers them in)."""
     if not os.path.isdir(STATE_DIR):
         return []
     recs = []
-    for f in sorted(os.listdir(STATE_DIR)):
+    for f in os.listdir(STATE_DIR):
         if f.endswith(".json"):
             with open(os.path.join(STATE_DIR, f)) as fh:
                 recs.append(json.load(fh))
-    return recs
+    return SORTS[0][1](recs)
 
 
 def parse_when(text):
@@ -1032,6 +1056,19 @@ def fit(text, width):
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
+def search_text(rec):
+    parts = [rec.get("name"), rec.get("workspace"), rec.get("tab"), rec.get("prompt")]
+    for pane in rec.get("panes", []):
+        parts += [pane.get("cwd"), pane.get("agent")]
+    return " ".join(str(p) for p in parts if p).lower()
+
+
+def matches(rec, query):
+    """Every space-separated word of query appears in the name, tab, prompt or a pane's folder."""
+    text = search_text(rec)
+    return all(word in text for word in query.lower().split())
+
+
 def picker_ui(scr, recs):
     import curses
     import textwrap
@@ -1042,17 +1079,27 @@ def picker_ui(scr, recs):
         curses.init_pair(i, fg, -1)
     accent, info, soon, danger = (curses.color_pair(i) for i in range(1, 5))
     sel, top, confirm = 0, 0, False
+    sort_i, searching, query = 0, False, {"buf": "", "pos": 0}
+    enter, esc, up, down = (curses.KEY_ENTER, "\n", "\r"), "\x1b", (curses.KEY_UP, "\x10"), (curses.KEY_DOWN, "\x0e")
 
     def put(y, x, text, attr=0):
         h, w = scr.getmaxyx()
         if 0 <= y < h and x < w:
             scr.addnstr(y, x, text, w - x - (1 if y == h - 1 else 0), attr)
 
+    def view_of():
+        return [r for r in SORTS[sort_i][1](recs) if matches(r, query["buf"])]
+
+    view = view_of()
     while True:
         scr.erase()
         h, w = scr.getmaxyx()
         now = dt.datetime.now()
-        put(0, 1, f"Parked tabs ({len(recs)})", accent | curses.A_BOLD)
+        count = f"{len(view)} of {len(recs)}" if len(view) != len(recs) else str(len(recs))
+        put(0, 1, f"Parked tabs ({count})", accent | curses.A_BOLD)
+        if recs:
+            order = f"‹ {SORTS[sort_i][0]} ›"
+            put(0, max(w - len(order) - 2, 0), order, info)
         if not recs:
             put(2, 1, "Nothing parked.", curses.A_DIM)
             put(h - 1, 1, "q close", curses.A_DIM)
@@ -1061,12 +1108,20 @@ def picker_ui(scr, recs):
                 return None
             continue
 
-        name_w = min(max(len(r["name"]) for r in recs), max(12, w // 3))
-        list_h = max(1, min(len(recs), (h - 4) // 2))
+        first = 2
+        if searching or query["buf"]:
+            put(1, 1, "/", accent | curses.A_BOLD)
+            put(1, 3, query["buf"], curses.A_BOLD if searching else curses.A_DIM)
+            first = 3
+        sel = min(sel, max(len(view) - 1, 0))
+        list_h = max(1, min(len(view) or 1, (h - first - 2) // 2))
         top = min(max(top, sel - list_h + 1), sel)
-        for row, i in enumerate(range(top, min(top + list_h, len(recs)))):
-            r = recs[i]
-            y, mark = 2 + row, i == sel
+        if not view:
+            put(first, 3, "No match.", curses.A_DIM)
+        name_w = min(max((len(r["name"]) for r in view), default=12), max(12, w // 3))
+        for row, i in enumerate(range(top, min(top + list_h, len(view)))):
+            r = view[i]
+            y, mark = first + row, i == sel
             when = until(r.get("wake_at"), now)
             when_attr = danger if when == "due" else soon if when != "manual" else curses.A_DIM
             base = curses.A_REVERSE | curses.A_BOLD if mark else 0
@@ -1078,61 +1133,93 @@ def picker_ui(scr, recs):
             put(y, x + 11, f"{pane_count(r):<8}", base or curses.A_DIM)
             put(y, x + 20, fit(f"{r.get('workspace')}/{r.get('tab')}", w - x - 21), base or info)
 
-        r = recs[sel]
-        y = 3 + list_h
-        put(y, 1, "─" * (w - 3), curses.A_DIM)
-        y += 1
-        wake_at = r.get("wake_at")
-        stamp = dt.datetime.fromisoformat(wake_at).strftime("%a %b %-d %H:%M") if wake_at else "by hand"
-        for label, value, attr in (
-            ("tab", f"{r.get('workspace')}/{r.get('tab')}", info),
-            ("wakes", f"{stamp}  ({until(wake_at, now)})" if wake_at else stamp, 0),
-        ):
-            put(y, 1, f"{label:<7}", curses.A_DIM)
-            put(y, 9, fit(value, w - 10), attr)
+        y = first + 1 + list_h
+        if view:
+            r = view[sel]
+            put(y, 1, "─" * (w - 3), curses.A_DIM)
             y += 1
-        prompt = r.get("prompt")
-        put(y, 1, "prompt", curses.A_DIM)
-        if not prompt:
-            put(y, 9, "none", curses.A_DIM)
-        else:
-            lines = []
-            for para in prompt.strip().split("\n"):
-                lines += textwrap.wrap(para, max(10, w - 10)) or [""]
-            room = h - 2 - y
-            if len(lines) > room:
-                lines = lines[: max(room - 1, 0)] + [f"… {len(lines) - room + 1} more lines"]
-            for ln in lines:
-                put(y, 9, ln, curses.A_DIM if ln.startswith("… ") else 0)
+            wake_at = r.get("wake_at")
+            stamp = dt.datetime.fromisoformat(wake_at).strftime("%a %b %-d %H:%M") if wake_at else "by hand"
+            for label, value, attr in (
+                ("tab", f"{r.get('workspace')}/{r.get('tab')}", info),
+                ("wakes", f"{stamp}  ({until(wake_at, now)})" if wake_at else stamp, 0),
+            ):
+                put(y, 1, f"{label:<7}", curses.A_DIM)
+                put(y, 9, fit(value, w - 10), attr)
                 y += 1
+            prompt = r.get("prompt")
+            put(y, 1, "prompt", curses.A_DIM)
+            if not prompt:
+                put(y, 9, "none", curses.A_DIM)
+            else:
+                lines = []
+                for para in prompt.strip().split("\n"):
+                    lines += textwrap.wrap(para, max(10, w - 10)) or [""]
+                room = h - 2 - y
+                if len(lines) > room:
+                    lines = lines[: max(room - 1, 0)] + [f"… {len(lines) - room + 1} more lines"]
+                for ln in lines:
+                    put(y, 9, ln, curses.A_DIM if ln.startswith("… ") else 0)
+                    y += 1
 
         if confirm:
-            put(h - 1, 1, f"Forget {r['name']} without waking it? y/n", danger | curses.A_BOLD)
+            put(h - 1, 1, f"Forget {view[sel]['name']} without waking it? y/n", danger | curses.A_BOLD)
+        elif searching:
+            put(h - 1, 1, "type to filter · enter wake · ↑/↓ move · esc clear", curses.A_DIM)
         else:
-            put(h - 1, 1, "enter wake · d forget · j/k move · q close", curses.A_DIM)
+            put(h - 1, 1, "enter wake · d forget · / search · ←/→ sort · j/k move · q close", curses.A_DIM)
+        if searching:
+            curses.curs_set(1)
+            scr.move(1, min(3 + query["pos"], w - 1))
+        else:
+            curses.curs_set(0)
         scr.refresh()
 
-        key = scr.getch()
+        key = scr.get_wch()
+        current = view[sel]["name"] if view else None
+        reorder = False
+        if key == curses.KEY_RESIZE:
+            continue
         if confirm:
             confirm = False
-            if key in (ord("y"), ord("Y")):
-                return ("forget", r)
-        elif key in (ord("q"), 27):
+            if key in ("y", "Y"):
+                return ("forget", view[sel])
+            continue
+        if key in enter:
+            if view:
+                return ("wake", view[sel])
+        elif key in up or (not searching and key == "k"):
+            sel = (sel - 1) % max(len(view), 1)
+        elif key in down or (not searching and key == "j"):
+            sel = (sel + 1) % max(len(view), 1)
+        elif searching:
+            if key == esc:
+                searching, query, reorder = False, {"buf": "", "pos": 0}, True
+            elif edit_text(query, key):
+                sel = 0
+            view = view_of()
+        elif key == "/":
+            searching = True
+        elif key == esc:
+            if not query["buf"]:
+                return None
+            query, reorder = {"buf": "", "pos": 0}, True
+        elif key == "q":
             return None
-        elif key in (curses.KEY_DOWN, ord("j"), 14):
-            sel = (sel + 1) % len(recs)
-        elif key in (curses.KEY_UP, ord("k"), 16):
-            sel = (sel - 1) % len(recs)
-        elif key in (curses.KEY_HOME, ord("g")):
+        elif key in (curses.KEY_LEFT, "h", curses.KEY_RIGHT, "l"):
+            step = -1 if key in (curses.KEY_LEFT, "h") else 1
+            sort_i, reorder = (sort_i + step) % len(SORTS), True
+        elif key in (curses.KEY_HOME, "g"):
             sel = 0
-        elif key in (curses.KEY_END, ord("G")):
-            sel = len(recs) - 1
-        elif key in (curses.KEY_ENTER, 10, 13):
-            return ("wake", r)
-        elif key in (ord("d"), curses.KEY_DC):
+        elif key in (curses.KEY_END, "G"):
+            sel = max(len(view) - 1, 0)
+        elif key in ("d", curses.KEY_DC) and view:
             confirm = True
-        elif ord("1") <= key <= ord("9") and key - ord("1") < len(recs):
-            sel = key - ord("1")
+        elif isinstance(key, str) and "1" <= key <= "9" and int(key) <= len(view):
+            sel = int(key) - 1
+        if reorder:
+            view = view_of()
+            sel = next((i for i, r in enumerate(view) if r["name"] == current), 0)
 
 
 def cmd_picker(_args):
